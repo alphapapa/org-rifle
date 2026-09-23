@@ -892,10 +892,10 @@ This is how the sausage is made."
             (case-fold-search t)
             (results nil))
       (save-excursion
-        ;; Go to first heading
         (goto-char (point-min))
-        (when (org-before-first-heading-p)
-          (outline-next-heading))
+        ;; Go to first heading
+        ;; (when (org-before-first-heading-p)
+        ;;   (outline-next-heading))
         ;; Search for matching nodes
         (cl-loop while (re-search-forward positive-re nil t)
                  for result = (save-excursion
@@ -904,13 +904,26 @@ This is how the sausage is made."
                  collect result
                  do (outline-next-heading))))))
 
+
 (defun helm-org-rifle--test-entry ()
   "Return list of entry data if entry at point matches.
 This is to be called from `helm-org-rifle--get-candidates-in-buffer',
 because it uses variables in its outer scope."
-  (-let* ((node-beg (org-entry-beginning-position))
-          (node-end (org-entry-end-position))
-          ((level reduced-level todo-keyword priority-char heading tags priority) (org-heading-components))
+  (-let* ((node-beg
+           (if (org-before-first-heading-p)
+               (point-min)
+             (org-entry-beginning-position)))
+          (node-end   (if (org-before-first-heading-p)
+                          (save-excursion
+                            (outline-next-heading)
+                            (point))
+                        (org-entry-end-position)))
+          ((level reduced-level todo-keyword priority-char heading tags priority)
+           (if (org-before-first-heading-p)
+               (list 1 1 nil nil
+                   (car (assoc-default "TITLE" (org-collect-keywords '("TITLE")))) ;; get document title if exists
+                   nil)
+             (org-heading-components)))
           (path nil)
           (priority (when priority-char
                       ;; TODO: Is there a better way to do this?  The
@@ -928,6 +941,7 @@ because it uses variables in its outer scope."
           (matching-positions-in-node nil)
           (matching-lines-in-node nil)
           (matched-words-with-context nil))
+
     ;; Goto beginning of node
     (goto-char node-beg)
 
