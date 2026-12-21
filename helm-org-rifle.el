@@ -471,6 +471,15 @@ would be ignored."
 (defvar helm-org-rifle-transformer nil
   "Function to transform results, usually for sorting.  Not intended to be user-set at this time.")
 
+(defvar helm-org-rifle--use-outline-path-cache nil
+  "Non-nil when `org-get-outline-path' accepts the `use-cache' argument.")
+
+(defvar helm-org-rifle--fontified-tags-cache nil
+  "Hash table caching fontified tag strings during a single search.")
+
+(defvar helm-org-rifle--pending-headings nil
+  "Cons cell collecting heading entries to batch-fontify after a search.")
+
 ;;;; Functions
 
 ;;;;; Commands
@@ -891,6 +900,10 @@ This is how the sausage is made."
                                       t))
             ;; TODO: Turn off case folding if tokens contains mixed case
             (case-fold-search t)
+            (helm-org-rifle--use-outline-path-cache (boundp 'org-outline-path-cache))
+            (org-outline-path-cache nil)
+            (helm-org-rifle--fontified-tags-cache (make-hash-table :test #'equal))
+            (helm-org-rifle--pending-headings (list 'pending))
             (results nil))
       (save-excursion
         ;; Go to first heading
@@ -898,12 +911,20 @@ This is how the sausage is made."
         (when (org-before-first-heading-p)
           (outline-next-heading))
         ;; Search for matching nodes
-        (cl-loop while (re-search-forward positive-re nil t)
-                 for result = (save-excursion
-                                (helm-org-rifle--test-entry))
-                 when result
-                 collect result
-                 do (outline-next-heading))))))
+        (setq results
+              (cl-loop while (re-search-forward positive-re nil t)
+                       for result = (save-excursion
+                                      (helm-org-rifle--test-entry))
+                       when result
+                       collect result
+                       do (outline-next-heading))))
+      (when (cdr helm-org-rifle--pending-headings)
+        (let ((pending (nreverse (cdr helm-org-rifle--pending-headings))))
+          (cl-loop for (cand _raw prefix suffix) in pending
+                   for fontified in (helm-org-rifle--fontify-strings
+                                     (mapcar #'cl-second pending))
+                   do (setcar cand (concat prefix fontified suffix)))))
+      results)))
 
 (defun helm-org-rifle--test-entry ()
   "Return list of entry data if entry at point matches.
@@ -959,7 +980,7 @@ because it uses variables in its outer scope."
            ;; TODO: Collect outline paths recursively in stages to avoid calling `org-get-outline-path' on every node.
            (or (cl-loop for elem in (when (or helm-org-rifle-test-against-path
                                               helm-org-rifle-always-test-excludes-against-path)
-                                      (setq path (org-get-outline-path)))
+                                      (setq path (helm-org-rifle--get-outline-path)))
                         thereis (string-match-p excludes-re elem))
                ;; FIXME: Doesn't quite match properly with
                ;; special chars, e.g. negating "!scratch"
@@ -997,7 +1018,7 @@ because it uses variables in its outer scope."
                                                               heading
                                                               tags)
                                                         (when helm-org-rifle-test-against-path
-                                                          (or path (setq path (org-get-outline-path))))
+                                                          (or path (setq path (helm-org-rifle--get-outline-path))))
                                                         (mapcar 'car matching-lines-in-node)))
                        for re in required-positive-re-list
                        always (cl-loop for target in targets
@@ -1028,7 +1049,7 @@ because it uses variables in its outer scope."
                       (setq heading (s-trim heading))
                       (if helm-org-rifle-fontify-headings
                           (let ((path (if helm-org-rifle-reverse-paths
-                                          (--> (org-get-outline-path t)
+                                          (--> (helm-org-rifle--get-outline-path t)
                                                (org-format-outline-path it 1000 nil "")
                                                (org-split-string it "")
                                                (nreverse it)
@@ -1038,12 +1059,17 @@ because it uses variables in its outer scope."
                                                    (concat (substring it 0 (- (window-width) 2))
                                                            "..")
                                                  it))
-                                        (--> (or path (org-get-outline-path))
+                                        (--> (or path (helm-org-rifle--get-outline-path))
                                              (append it (list heading))
                                              (org-format-outline-path it)
                                              (org-link-display-format it))))
                                 (tags (if tags
-                                          (concat " " (helm-org-rifle-fontify-like-in-org-mode tags))
+                                          (or (and helm-org-rifle--fontified-tags-cache
+                                                   (gethash tags helm-org-rifle--fontified-tags-cache))
+                                              (let ((fontified (concat " " (helm-org-rifle-fontify-like-in-org-mode tags))))
+                                                (when helm-org-rifle--fontified-tags-cache
+                                                  (puthash tags fontified helm-org-rifle--fontified-tags-cache))
+                                                fontified))
                                         "")))
                             (when (and helm-org-rifle-show-todo-keywords
                                        todo-keyword)
@@ -1065,46 +1091,51 @@ because it uses variables in its outer scope."
                             (concat path tags))
                         ;; Not fontifying
                         (s-join "/" (cl-typecase path
-                                      (null (org-get-outline-path))
+                                      (null (helm-org-rifle--get-outline-path))
                                       (list path)))))
                   ;; No path or not showing path
                   (if helm-org-rifle-fontify-headings
-                      (helm-org-rifle-fontify-like-in-org-mode
-                       (s-join " " (-non-nil
-                                    ;; NOTE: Using `-non-nil' isn't essential here, so we might
-                                    ;; consider removing it to increase performance, but it means
-                                    ;; leaving an extra space between the heading starts and the
-                                    ;; heading text when there is no to-do keyword.
-                                    (list (s-repeat level "*")
-                                          (when (and helm-org-rifle-show-todo-keywords
-                                                     todo-keyword)
-                                            (propertize todo-keyword
-                                                        'face (org-get-todo-face todo-keyword)))
-                                          heading
-                                          (concat tags " ")))))
+                      (let ((raw-heading
+                             (s-join " " (-non-nil
+                                          ;; NOTE: Using `-non-nil' isn't essential here, so we might
+                                          ;; consider removing it to increase performance, but it means
+                                          ;; leaving an extra space between the heading starts and the
+                                          ;; heading text when there is no to-do keyword.
+                                          (list (s-repeat level "*")
+                                                (when (and helm-org-rifle-show-todo-keywords
+                                                           todo-keyword)
+                                                  (propertize todo-keyword
+                                                              'face (org-get-todo-face todo-keyword)))
+                                                heading
+                                                (concat tags " "))))))
+                        (if helm-org-rifle--pending-headings
+                            (cons 'deferred raw-heading)
+                          (helm-org-rifle-fontify-like-in-org-mode raw-heading)))
                     ;; Not fontifying
                     (s-join " " (list (s-repeat level "*") heading tags)))))
 
-          (setq entry
-                (if helm-org-rifle-show-full-contents
-                    (s-join helm-org-rifle-heading-contents-separator
-                            (list (if helm-org-rifle-show-level-stars
-                                      (concat (s-repeat level "*") " " heading)
-                                    heading)
-                                  (buffer-substring (save-excursion
-                                                      (goto-char node-beg)
-                                                      (org-end-of-meta-data)
-                                                      (point))
-                                                    node-end)))
-                  ;; Show context strings
-                  (s-join helm-org-rifle-heading-contents-separator
-                          (list (if helm-org-rifle-show-level-stars
-                                    (concat (s-repeat level "*") " " heading)
-                                  heading)
-                                (s-join helm-org-rifle-ellipsis-string
-                                        matched-words-with-context)))))
-          ;; Return list in format: text-for-display node-beg
-          (cons entry (cons buffer node-beg)))))))
+          (let ((prefix (if helm-org-rifle-show-level-stars
+                            (concat (s-repeat level "*") " ")
+                          ""))
+                (body (if helm-org-rifle-show-full-contents
+                          (buffer-substring (save-excursion
+                                              (goto-char node-beg)
+                                              (org-end-of-meta-data)
+                                              (point))
+                                            node-end)
+                        (s-join helm-org-rifle-ellipsis-string
+                                matched-words-with-context))))
+            (if (and (consp heading) (eq (car heading) 'deferred))
+                (let ((cand (cons nil (cons buffer node-beg))))
+                  (push (list cand
+                              (cdr heading)
+                              prefix
+                              (concat helm-org-rifle-heading-contents-separator body))
+                        (cdr helm-org-rifle--pending-headings))
+                  cand)
+              (setq entry (concat prefix heading helm-org-rifle-heading-contents-separator body))
+              ;; Return list in format: text-for-display node-beg
+              (cons entry (cons buffer node-beg)))))))))
 
 (defun helm-org-rifle--parse-input (input)
   "Return list of token types in INPUT string.
@@ -1522,21 +1553,29 @@ trimmed."
            ;; top-level heading.  I guess this could be fixed with
            ;; overlays...but that is a project for another day.
            (setq text (concat "* " path-string "\n" text))))))
-    (with-temp-buffer
-      (insert text)
-      (goto-char (point-min))
-      (while (re-search-forward org-drawer-regexp nil t)
-        ;; Remove drawers
-        (delete-region (match-beginning 0)
-                       (progn (re-search-forward
-                               "^[ \t]*:END:.*\n?" nil 'move)
-                              (point))))
-      ;; Return entry
-      ;; NOTE: The order of these probably doesn't matter, but in case
-      ;; it ever became a performance issue, might be worth fiddling
-      ;; with.
-      (s-trim
-       (buffer-substring (point-min) (point-max))))))
+    (if (string-match-p org-drawer-regexp text)
+        (let ((pos 0)
+              (len (length text))
+              parts)
+          (while (and (< pos len)
+                      (string-match org-drawer-regexp text pos))
+            (let ((drawer-beg (match-beginning 0))
+                  (after-open (match-end 0)))
+              (when (> drawer-beg pos)
+                (push (substring text pos drawer-beg) parts))
+              (setq pos (if (string-match "^[ \t]*:END:.*\n?" text after-open)
+                            (match-end 0)
+                          len))))
+          (when (< pos len)
+            (push (substring text pos) parts))
+          (s-trim (apply #'concat (nreverse parts))))
+      (s-trim text))))
+
+(defun helm-org-rifle--get-outline-path (&optional with-self)
+  "Return outline path for heading at point, using Org's cache when available."
+  (if helm-org-rifle--use-outline-path-cache
+      (org-get-outline-path with-self t)
+    (org-get-outline-path with-self)))
 
 (defun helm-org-rifle--speed-command (command)
   "Call COMMAND with `org-speed-move-safe', ignoring any errors."
@@ -1547,6 +1586,33 @@ trimmed."
 That is, if its name does not start with a space."
   (not (s-starts-with? " " (buffer-name buffer))))
 
+(defun helm-org-rifle--get-fontify-buffer ()
+  "Return the invisible buffer used to fontify `org-mode' strings."
+  (or (get-buffer helm-org-rifle-fontify-buffer-name)
+      (with-current-buffer (get-buffer-create helm-org-rifle-fontify-buffer-name)
+        (let ((org-inhibit-startup t)
+              (org-element-use-cache nil))
+          (delay-mode-hooks (org-mode)))
+        (setq-local org-element-use-cache nil)
+        (current-buffer))))
+
+(defun helm-org-rifle--fontify-strings (strings &optional odd-levels)
+  "Fontify list of single-line Org heading STRINGS in a single pass."
+  (when strings
+    (with-current-buffer (helm-org-rifle--get-fontify-buffer)
+      (let (bounds)
+        (let ((inhibit-modification-hooks t))
+          (erase-buffer)
+          (dolist (s strings)
+            (let ((beg (point)))
+              (insert s)
+              (push (cons beg (point)) bounds)
+              (insert "\n\n"))))
+        (let ((org-odd-levels-only odd-levels))
+          (font-lock-ensure))
+        (cl-loop for (beg . end) in (nreverse bounds)
+                 collect (buffer-substring beg end))))))
+
 (defun helm-org-rifle-fontify-like-in-org-mode (s &optional odd-levels)
   "Fontify string S like in Org-mode.
 
@@ -1555,19 +1621,13 @@ because it creates a new temporary buffer and runs `org-mode' for
 every string it fontifies.  This function reuses a single
 invisible buffer and only runs `org-mode' when the buffer is
 created."
-  (let ((buffer (get-buffer helm-org-rifle-fontify-buffer-name)))
-    (unless buffer
-      (setq buffer (get-buffer-create helm-org-rifle-fontify-buffer-name))
-      (with-current-buffer buffer
-        (org-mode)))
-    (with-current-buffer buffer
+  (with-current-buffer (helm-org-rifle--get-fontify-buffer)
+    (let ((inhibit-modification-hooks t))
       (erase-buffer)
-      (insert s)
-      (let ((org-odd-levels-only odd-levels))
-        ;; FIXME: "Warning: ‘font-lock-fontify-buffer’ is for interactive use only; use
-        ;; ‘font-lock-ensure’ or ‘font-lock-flush’ instead."
-        (font-lock-fontify-buffer)
-        (buffer-string)))))
+      (insert s))
+    (let ((org-odd-levels-only odd-levels))
+      (font-lock-ensure)
+      (buffer-string))))
 
 (defun helm-org-rifle-insert-source-header (text)
   "Insert header containing TEXT into the current buffer.
