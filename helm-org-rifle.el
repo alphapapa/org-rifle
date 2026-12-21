@@ -127,6 +127,7 @@
 (require 'f)
 (require 'helm)
 (require 'org)
+(require 'org-element)
 (require 's)
 
 ;;;; Vars
@@ -1423,16 +1424,19 @@ This helps the user remove unwanted results from the buffer."
 Objects are those provided by `org-element-timestamp-parser'."
   (save-excursion
     (goto-char (or node-start (org-entry-beginning-position)))
-    (let ((node-end (or node-end (org-entry-end-position))))
-      ;; FIXME: `org-element-timestamp-successor' doesn't exist anymore?
-      (cl-loop for ts-start = (cdr (org-element-timestamp-successor))
-               while (and ts-start (< ts-start node-end))
-               collect (progn
-                         (goto-char ts-start)
-                         (org-element-timestamp-parser))
-               into result
-               do (goto-char (plist-get (cadar (last result)) :end))
-               finally return result))))
+    (let ((node-end (or node-end (org-entry-end-position)))
+          result)
+      (while (and (< (point) node-end)
+                  (re-search-forward org-ts-regexp-both node-end t))
+        (let ((match-end (match-end 0)))
+          (goto-char (match-beginning 0))
+          (let ((ts (org-element-timestamp-parser)))
+            (when ts
+              (push ts result))
+            (goto-char (max match-end
+                            (or (and ts (org-element-property :end ts))
+                                match-end))))))
+      (nreverse result))))
 
 (defun helm-org-rifle-add-timestamps-to-nodes (nodes)
   "Add `:timestamps' and `:timestamp-floats' to NODES.
@@ -1442,10 +1446,11 @@ NODES is a list of plists as returned by `helm-org-rifle-transform-candidates-to
        (--map (plist-put it :timestamps (helm-org-rifle-timestamps-in-node (plist-get it :node-beg))))
        ;; Add float-converted timestamps
        (-map (lambda (node)
-               (let ((timestamps (cdar (plist-get node :timestamps))))
+               (let ((timestamps (plist-get node :timestamps)))
                  (plist-put node
                             :timestamp-floats (if timestamps
-                                                  (--map (org-time-string-to-seconds (plist-get it :raw-value))
+                                                  (--map (org-time-string-to-seconds
+                                                          (org-element-property :raw-value it))
                                                          timestamps)
                                                 (list 0))))))))
 
@@ -1609,14 +1614,7 @@ From `helm-insert-header'."
 
 (defun helm-org-rifle-replace-links-in-string (string)
   "Replace `org-mode' links in STRING with their descriptions."
-  ;; FIXME: Use `org-link-display-format'.
-  (if (string-match org-bracket-link-regexp string)
-      (replace-regexp-in-string org-bracket-link-regexp
-                                (lambda (text) (or (match-string-no-properties 3 text)
-                                                   (match-string-no-properties 1 text)))
-                                string t t)
-    ;; No links found; return original string
-    string))
+  (org-link-display-format string))
 
 (defun helm-org-rifle-split-tags-in-input-list (input)
   "Split strings containing multiple Org tags in INPUT into separate tag strings.
@@ -1638,7 +1636,7 @@ i.e. for S \":tag1:tag2:\" a list '(\":tag1:\" \":tag2:\") is returned."
            for tag in (s-match-strings-all "\\(!?\\)\\(:[[:alnum:]_@#%%]+:\\)" s)
            if skip
            do (setq skip nil)
-           else if (string= "!" (second tag))
+           else if (string= "!" (cl-second tag))
            do (setq skip t)
            and collect (car tag)
            else collect (car tag)))
@@ -1672,10 +1670,10 @@ Return sorting function corresponding to chosen description string."
   ;; defcustom.
   (let* ((choices (--remove (stringp (-last-item it)) ; Filter empty "Custom function"
                             (cdr (get 'helm-org-rifle-sort-order 'custom-type))))
-         (choice-tag (helm-comp-read "Sort by: " (--map (third it)
+         (choice-tag (helm-comp-read "Sort by: " (--map (cl-third it)
                                                         choices))))
     (cl-loop for choice in choices
-             when (string= (third choice) choice-tag)
+             when (string= (cl-third choice) choice-tag)
              return (-last-item choice))))
 
 (defun helm-org-rifle-transform-candidates-to-list-of-nodes (candidates)
